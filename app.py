@@ -1,70 +1,215 @@
-import os
-import math
-import time
-import threading
-import requests
 from flask import Flask, render_template, jsonify, request
+import requests
 from datetime import datetime
 
 app = Flask(__name__, static_folder='web', static_url_path='/web')
 
-# 設定（環境変数から取得。デフォルトは福岡周辺）
-LAT = float(os.environ.get("LATITUDE", "33.5"))
-LON = float(os.environ.get("LONGITUDE", "130.33"))
-RADIUS_NM = float(os.environ.get("RADIUS_NM", "10"))
-NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "Flight-Alert")
-
-# OpenSkyの認証情報（任意）
-OPENSKY_USER = os.environ.get("OPENSKY_USER", None)
-OPENSKY_PASS = os.environ.get("OPENSKY_PASS", None)
-
-# 一度通知した機体を記憶するセット
-notified_aircraft = set()
-
-# 航空会社のICAO3レターコード辞書
-AIRLINE_DICT = {
-    "JAL": "日本航空 (JAL)",
-    "ANA": "全日空 (ANA)",
-    "SKY": "スカイマーク",
-    "APJ": "Peach",
-    "JJP": "ジェットスター・ジャパン",
-    "SFJ": "スターフライヤー",
-    "SNJ": "ソラシドエア",
-    "ADO": "AIRDO",
-    "FDA": "フジドリームエアラインズ",
-    "KAL": "大韓航空",
-    "AAR": "アシアナ航空",
-    "JNA": "ジンエアー",
-    "TWB": "ティーウェイ航空",
-    "JJA": "チェジュ航空",
-    "EOK": "エアロK",
-    "EVA": "エバー航空",
-    "CAL": "チャイナエアライン",
-    "CPA": "キャセイパシフィック航空",
-    "THA": "タイ国際航空",
-    "SIA": "シンガポール航空",
-    "HVN": "ベトナム航空",
-    "VJC": "ベトジェットエア",
-    "MAS": "マレーシア航空",
-    "AXM": "エアアジア",
-    "UPS": "UPS航空 (貨物)",
-    "FDX": "フェデックス (貨物)",
-}
-
-# 空港座標リストや天気アイコン等はそのまま維持
+# 日本全国の主要・地方空港マッピングおよび、海外就航地（ディープな都市や台北松山なども網羅）
 AIRPORT_COORDS = {
-    "福岡": {"lat": 33.5859, "lon": 130.4507},
+    # 北海道
+    "新千歳": {"lat": 42.7752, "lon": 141.6923},
+    "函館": {"lat": 41.7700, "lon": 140.8219},
+    "旭川": {"lat": 43.6708, "lon": 142.4475},
+    "釧路": {"lat": 43.0411, "lon": 144.1931},
+    "帯広": {"lat": 42.7333, "lon": 143.2172},
+    "女満別": {"lat": 43.8806, "lon": 144.1642},
+    "稚内": {"lat": 45.4039, "lon": 141.8006},
+    "中標津": {"lat": 43.5775, "lon": 144.9603},
+    "紋別": {"lat": 44.3042, "lon": 143.4042},
+    "奥尻": {"lat": 42.0719, "lon": 139.4328},
+    "利尻": {"lat": 45.2422, "lon": 141.1858},
+    "札幌丘珠": {"lat": 43.1161, "lon": 141.3800},
+
+    # 東北
+    "青森": {"lat": 40.7347, "lon": 140.6906},
+    "三沢": {"lat": 40.7033, "lon": 141.3683},
+    "花巻": {"lat": 39.4308, "lon": 141.1356},
+    "仙台": {"lat": 38.1397, "lon": 140.9169},
+    "秋田": {"lat": 39.6156, "lon": 140.2186},
+    "大館能代": {"lat": 40.1919, "lon": 140.3708},
+    "山形": {"lat": 38.4119, "lon": 140.3711},
+    "庄内": {"lat": 38.8122, "lon": 139.7878},
+    "福島": {"lat": 37.2272, "lon": 140.4319},
+
+    # 関東・甲信越
     "羽田": {"lat": 35.5494, "lon": 139.7798},
     "成田": {"lat": 35.7647, "lon": 140.3863},
-    "新千歳": {"lat": 42.7752, "lon": 141.6923},
+    "茨城": {"lat": 36.1808, "lon": 140.4144},
+    "大島": {"lat": 34.7822, "lon": 139.3603},
+    "八丈島": {"lat": 33.1147, "lon": 139.7858},
+    "三宅島": {"lat": 34.0736, "lon": 139.5603},
+    "調布": {"lat": 35.6717, "lon": 139.5281},
+    "新潟": {"lat": 37.9558, "lon": 139.1214},
+    "松本": {"lat": 36.1667, "lon": 137.9228},
+
+    # 中部・北陸
+    "中部": {"lat": 34.8583, "lon": 136.8053},
+    "小牧": {"lat": 35.2550, "lon": 136.9244},
+    "富士山静岡": {"lat": 34.7961, "lon": 138.1894},
+    "富山": {"lat": 36.6483, "lon": 137.1875},
+    "小松": {"lat": 36.3947, "lon": 136.4075},
+    "能登": {"lat": 37.2931, "lon": 136.9603},
+    "福井": {"lat": 36.1417, "lon": 136.2242},
+
+    # 近畿
     "伊丹": {"lat": 34.7855, "lon": 135.4382},
     "関西": {"lat": 34.4320, "lon": 135.2304},
+    "神戸": {"lat": 34.6328, "lon": 135.2239},
+    "南紀白浜": {"lat": 33.6622, "lon": 135.3622},
+    "但馬": {"lat": 35.5136, "lon": 134.7869},
+
+    # 中国・四国
+    "鳥取": {"lat": 35.5300, "lon": 134.1664},
+    "米子": {"lat": 35.4922, "lon": 133.2364},
+    "出雲": {"lat": 35.4136, "lon": 132.8894},
+    "石見": {"lat": 34.6764, "lon": 131.7900},
+    "隠岐": {"lat": 36.1811, "lon": 133.3333},
+    "岡山": {"lat": 34.7569, "lon": 133.8553},
+    "広島": {"lat": 34.4361, "lon": 132.9194},
+    "岩国": {"lat": 34.1439, "lon": 132.2361},
+    "山口宇部": {"lat": 33.9300, "lon": 131.2489},
+    "徳島": {"lat": 34.1328, "lon": 134.6067},
+    "高松": {"lat": 34.2142, "lon": 134.0156},
+    "松山": {"lat": 33.8272, "lon": 132.7000},
+    "高知": {"lat": 33.5461, "lon": 133.6694},
+
+    # 九州・沖縄
+    "福岡": {"lat": 33.5859, "lon": 130.4507},
+    "北九州": {"lat": 33.8456, "lon": 131.0347},
+    "佐賀": {"lat": 33.1497, "lon": 130.3022},
+    "長崎": {"lat": 32.9169, "lon": 129.9136},
+    "壱岐": {"lat": 33.7489, "lon": 129.7850},
+    "対馬": {"lat": 34.2881, "lon": 129.3308},
+    "五島福江": {"lat": 32.6664, "lon": 128.8328},
+    "熊本": {"lat": 32.8372, "lon": 130.8553},
+    "天草": {"lat": 32.4819, "lon": 130.1586},
+    "大分": {"lat": 33.4794, "lon": 131.7372},
+    "宮崎": {"lat": 31.8772, "lon": 131.4486},
+    "鹿児島": {"lat": 31.8033, "lon": 130.7194},
+    "奄美": {"lat": 28.4306, "lon": 129.7125},
+    "屋久島": {"lat": 30.3853, "lon": 130.6592},
+    "種子島": {"lat": 30.6094, "lon": 130.9583},
+    "喜界": {"lat": 28.3211, "lon": 129.9281},
+    "徳之島": {"lat": 27.8364, "lon": 128.8814},
+    "沖永良部": {"lat": 27.4256, "lon": 128.7008},
+    "与論": {"lat": 27.0439, "lon": 128.4011},
     "那覇": {"lat": 26.1958, "lon": 127.6458},
+    "宮古": {"lat": 24.7828, "lon": 125.2950},
+    "下地島": {"lat": 24.8267, "lon": 125.1447},
+    "新石垣": {"lat": 24.3964, "lon": 124.2450},
+    "久米島": {"lat": 26.3636, "lon": 126.7136},
+    "与那国": {"lat": 24.4672, "lon": 122.9772},
+    "多良間": {"lat": 24.6539, "lon": 124.6775},
+    "南大東": {"lat": 25.8467, "lon": 131.2636},
+    "北大東": {"lat": 25.9464, "lon": 131.3286},
+    "慶良間": {"lat": 26.1683, "lon": 127.2931},
+    "粟国": {"lat": 26.5928, "lon": 127.2386},
+
+    # --- 海外就航地（主要都市・ディープな都市・追加分含む） ---
+    "ソウル（仁川）": {"lat": 37.4692, "lon": 126.4505},
+    "ソウル（金浦）": {"lat": 37.5587, "lon": 126.7906},
+    "釜山": {"lat": 35.1795, "lon": 128.9382},
+    "大邱": {"lat": 35.5644, "lon": 128.6617},
+    "済州": {"lat": 33.5113, "lon": 126.4930},
+    "清州": {"lat": 36.7166, "lon": 127.4994},
+    "北京（首都）": {"lat": 40.0799, "lon": 116.6031},
+    "北京（大興）": {"lat": 39.5097, "lon": 116.4106},
+    "上海": {"lat": 31.1443, "lon": 121.8083},
+    "広州": {"lat": 23.3924, "lon": 113.2988},
+    "深圳": {"lat": 22.6393, "lon": 113.8107},
+    "成都": {"lat": 30.5785, "lon": 103.9471},
+    "大連": {"lat": 38.9656, "lon": 121.5386},
+    "青島": {"lat": 36.2660, "lon": 120.3740},
+    "天津": {"lat": 39.1244, "lon": 117.3461},
+    "杭州": {"lat": 30.2295, "lon": 120.4344},
+    "西安": {"lat": 34.4471, "lon": 108.7514},
+    "南京": {"lat": 31.7420, "lon": 118.8620},
+    "石家庄": {"lat": 38.2797, "lon": 114.6953},
+    "福州": {"lat": 25.9353, "lon": 119.6631},
+    "香港": {"lat": 22.3080, "lon": 113.9185},
+    "マカオ": {"lat": 22.1494, "lon": 113.5914},
+    "台北（桃園）": {"lat": 25.0797, "lon": 121.2342},
+    "台北（松山）": {"lat": 25.0680, "lon": 121.5519},  # 追加
+    "高雄": {"lat": 22.5771, "lon": 120.3500},
+    "台中": {"lat": 24.2575, "lon": 120.6200},
+    "台南": {"lat": 22.9514, "lon": 120.2086},  # 追加
+    "シンガポール": {"lat": 1.3644, "lon": 103.9915},
+    "バンコク（スワンナプーム）": {"lat": 13.6900, "lon": 100.7501},
+    "バンコク（ドンムアン）": {"lat": 13.9126, "lon": 100.6067},  # 追加
+    "チェンマイ": {"lat": 18.7668, "lon": 98.9626},
+    "プーケット": {"lat": 8.1132, "lon": 98.3169},
+    "ハノイ": {"lat": 21.2212, "lon": 105.8072},
+    "ホーチミン": {"lat": 10.8185, "lon": 106.6520},
+    "ダナン": {"lat": 16.0439, "lon": 108.1994},
+    "ニャチャン": {"lat": 12.1994, "lon": 109.2158},
+    "マニラ": {"lat": 14.5086, "lon": 121.0194},
+    "セブ": {"lat": 10.3508, "lon": 123.9788},
+    "クラーク": {"lat": 15.1858, "lon": 120.5597},
+    "クアラルンプール": {"lat": 2.7456, "lon": 101.7099},
+    "コタキナバル": {"lat": 5.9372, "lon": 116.0511},
+    "ブルネイ": {"lat": 4.9444, "lon": 114.9283},  # バンダルスリブガワン追加
+    "ジャカルタ": {"lat": -6.1256, "lon": 106.6558},
+    "デンパサール": {"lat": -8.7482, "lon": 115.1672},
+    "デリー": {"lat": 28.5562, "lon": 77.1000},
+    "ムンバイ": {"lat": 19.0887, "lon": 72.8679},
+    "ベンガルール": {"lat": 13.1986, "lon": 77.7066},
+    "コロンボ": {"lat": 7.1808, "lon": 79.8842},
+    "ドバイ": {"lat": 25.2532, "lon": 55.3657},
+    "アブダビ": {"lat": 24.4330, "lon": 54.6511},
+    "ドーハ": {"lat": 25.2731, "lon": 51.6081},
+    "リヤド": {"lat": 24.9576, "lon": 46.6988},
+    "イスタンブール": {"lat": 41.2753, "lon": 28.7519},
+    "アディスアベバ": {"lat": 8.9779, "lon": 38.7993},
+    "カイロ": {"lat": 30.1219, "lon": 31.4056},  # 追加
+    "パリ": {"lat": 49.0097, "lon": 2.5479},
+    "フランクフルト": {"lat": 50.0333, "lon": 8.5706},
+    "ミュンヘン": {"lat": 48.3538, "lon": 11.7861},
+    "アムステルダム": {"lat": 52.3105, "lon": 4.7683},
+    "ヘルシンキ": {"lat": 60.3172, "lon": 24.9633},
+    "ロンドン": {"lat": 51.4700, "lon": -0.4543},
+    "チューリッヒ": {"lat": 47.4647, "lon": 8.5492},
+    "ウィーン": {"lat": 48.1103, "lon": 16.5697},
+    "ローマ": {"lat": 41.8003, "lon": 12.2389},
+    "ミラノ": {"lat": 45.6306, "lon": 8.7281},  # 追加
+    "マドリード": {"lat": 40.4936, "lon": -3.5668},
+    "ワルシャワ": {"lat": 52.1657, "lon": 20.9671},
+    "ストックホルム": {"lat": 59.6519, "lon": 17.9186},  # 追加
+    "ロサンゼルス": {"lat": 33.9416, "lon": -118.4085},
+    "サンフランシスコ": {"lat": 37.6213, "lon": -122.3790},
+    "シカゴ": {"lat": 41.9742, "lon": -87.9073},
+    "ヒューストン": {"lat": 29.9844, "lon": -95.3414},
+    "ニューヨーク": {"lat": 40.6413, "lon": -73.7781},
+    "シアトル": {"lat": 47.4502, "lon": -122.3088},
+    "アトランタ": {"lat": 33.6407, "lon": -84.4277},
+    "ダラス": {"lat": 32.8998, "lon": -97.0403},
+    "ホノルル": {"lat": 21.3187, "lon": -157.9225},
+    "コナ": {"lat": 19.7388, "lon": -156.0456},
+    "グアム": {"lat": 13.4834, "lon": 144.7960},
+    "サイパン": {"lat": 15.1189, "lon": 145.7292},  # 追加
+    "バンクーバー": {"lat": 49.1967, "lon": -123.1815},
+    "トロント": {"lat": 43.6777, "lon": -79.6248},
+    "メキシコシティ": {"lat": 19.4363, "lon": -99.0721},
+    "シドニー": {"lat": -33.9461, "lon": 151.1772},
+    "メルボルン": {"lat": -37.6690, "lon": 144.8410},
+    "ブリスベン": {"lat": -27.3842, "lon": 153.1175},
+    "ケアンズ": {"lat": -16.8858, "lon": 145.7556},
+    "ゴールドコースト": {"lat": -28.1644, "lon": 153.5042},
+    "パース": {"lat": -31.9403, "lon": 115.9669},  # 追加
+    "オークランド": {"lat": -37.0082, "lon": 174.7850},
+    "パペーテ": {"lat": -17.5556, "lon": -149.6111},
+    "ヌーメア": {"lat": -22.2597, "lon": 166.4714},
+    "ナンディ": {"lat": -17.7526, "lon": 177.4452},
+    "ウランバートル": {"lat": 47.8431, "lon": 106.9650}
 }
 
 WEATHER_ICONS = {
     0: "☀️", 1: "🌤️", 2: "⛅", 3: "☁️",
-    45: "🌫️", 61: "☔", 71: "❄️", 80: "🌦️", 95: "⚡"
+    45: "🌫️", 48: "🌫️",
+    51: "🌧️", 53: "🌧️", 55: "🌧️",
+    61: "☔", 63: "☔", 65: "☔",
+    71: "❄️", 73: "❄️", 75: "❄️",
+    80: "🌦️", 81: "🌦️", 82: "🌦️",
+    95: "⚡", 96: "⚡", 99: "⚡"
 }
 
 flight_data = {
@@ -82,89 +227,10 @@ flight_data = {
     "boarding_time": "9:15",
     "weather_icon": "☀️",
     "weather_temp": "21°C",
+    "weather_temp_min": "12°C",
     "weather_date": datetime.now().strftime("%m月%d日"),
     "notice_message": "おくれ（使用機到着遅れのため）"
 }
-
-def parse_flight_info(callsign):
-    callsign = callsign.strip().upper()
-    if len(callsign) >= 4 and callsign[:3].isalpha():
-        icao_code = callsign[:3]
-        flight_num = callsign[3:]
-        airline_name = AIRLINE_DICT.get(icao_code, f"その他 ({icao_code})")
-        return airline_name, flight_num
-    return "その他 / プライベート機", callsign
-
-def check_flights():
-    global notified_aircraft
-    print("✈️ 航空機監視スレッドを開始しました（OpenSky・統合版）。", flush=True)
-    
-    lat_delta = RADIUS_NM / 60.0
-    lon_delta = RADIUS_NM / (60.0 * math.cos(math.radians(LAT)))
-    
-    lamin = LAT - lat_delta
-    lamax = LAT + lat_delta
-    lomin = LON - lon_delta
-    lomax = LON + lon_delta
-
-    auth = (OPENSKY_USER, OPENSKY_PASS) if OPENSKY_USER and OPENSKY_PASS else None
-
-    while True:
-        try:
-            url = f"https://opensky-network.org/api/states/all?lamin={lamin}&lamax={lamax}&lomin={lomin}&lomax={lomax}"
-            response = requests.get(url, auth=auth, timeout=15)
-            
-            if response.status_code == 200:
-                data = response.json()
-                states = data.get("states", []) or []
-                print(f"📡 API取得成功: 指定範囲内に {len(states)} 機を検出中（緯度:{LAT}, 経度:{LON}）", flush=True)
-                
-                current_batch = set()
-                for s in states:
-                    hex_id = s[0]
-                    raw_flight = (s[1] or "").strip()
-                    on_ground = s[8]
-                    
-                    if on_ground:
-                        continue
-                        
-                    alt_m = s[7]
-                    alt_ft = int(alt_m * 3.28084) if alt_m is not None else "不明"
-                    
-                    if hex_id:
-                        current_batch.add(hex_id)
-                        
-                        if hex_id not in notified_aircraft:
-                            airline, flight_num = parse_flight_info(raw_flight) if raw_flight else ("不明", "不明")
-                            display_flight = f"{airline} {flight_num}便" if raw_flight else "便名不明"
-                            fr24_url = f"https://www.flightradar24.com/{raw_flight}" if raw_flight else "https://www.flightradar24.com/"
-                            
-                            msg = f"航空会社: {airline}\n便名: {flight_num}\n高度: {alt_ft} ft"
-                            
-                            ntfy_res = requests.post(
-                                f"https://ntfy.sh/{NTFY_TOPIC}",
-                                data=msg.encode("utf-8"),
-                                headers={
-                                    "Title": f"✈️ 上空通過: {display_flight}",
-                                    "Click": fr24_url,
-                                    "Priority": "default"
-                                }
-                            )
-                            print(f"🚀 通知送信実行: {display_flight} (ステータス: {ntfy_res.status_code})", flush=True)
-                            notified_aircraft.add(hex_id)
-                
-                notified_aircraft = notified_aircraft.intersection(current_batch)
-                
-            elif response.status_code == 429:
-                print("⚠️ API制限（429）を検知しました。2分間待機します...", flush=True)
-                time.sleep(120)
-            else:
-                print(f"⚠️ APIエラー: ステータスコード {response.status_code}", flush=True)
-                
-        except Exception as e:
-            print(f"❌ エラー発生: {e}", flush=True)
-            
-        time.sleep(60)
 
 @app.route('/')
 def index():
@@ -184,7 +250,7 @@ def update_flight_data():
 
 @app.route('/api/weather', methods=['GET'])
 def get_weather():
-    dest = request.args.get('destination', '福岡')
+    dest = request.args.get('destination', '福江')
     coords = AIRPORT_COORDS.get(dest, AIRPORT_COORDS["福岡"])
     
     try:
@@ -205,13 +271,7 @@ def get_weather():
 
 @app.route('/api/fetch-live-flight', methods=['POST'])
 def fetch_live_flight():
-    return jsonify({"status": "ok", "message": "OpenSky background monitoring active"})
-
-def run_background_checker():
-    thread = threading.Thread(target=check_flights, daemon=True)
-    thread.start()
+    return jsonify({"status": "error", "message": "リアルタイム取得機能は準備中です"})
 
 if __name__ == '__main__':
-    run_background_checker()
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host='0.0.0.0', port=port, debug=True)
+    app.run(host='0.0.0.0', port=5000, debug=True)
