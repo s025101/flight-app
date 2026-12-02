@@ -13,7 +13,7 @@ LON = float(os.environ.get("LONGITUDE", "130.33"))
 RADIUS_NM = float(os.environ.get("RADIUS_NM", "10"))    # 検知半径（海里）
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "Flight-Alert")
 
-# OpenSkyの認証情報（任意。持っていればRenderのEnvironment Variablesに設定可能）
+# OpenSkyの認証情報（任意。無料アカウントがあればさらに安定します）
 OPENSKY_USER = os.environ.get("OPENSKY_USER", None)
 OPENSKY_PASS = os.environ.get("OPENSKY_PASS", None)
 
@@ -87,13 +87,10 @@ def check_flights():
                 
                 current_batch = set()
                 for s in states:
-                    # OpenSkyのレスポンス構造:
-                    # 0: icao24, 1: callsign, 2: origin_country, 5: lon, 6: lat, 7: baro_altitude (m), 8: on_ground
                     hex_id = s[0]
                     raw_flight = (s[1] or "").strip()
                     on_ground = s[8]
                     
-                    # 地上にいる機体はスキップ
                     if on_ground:
                         continue
                         
@@ -133,7 +130,6 @@ def check_flights():
         except Exception as e:
             print(f"❌ エラー発生: {e}", flush=True)
             
-        # OpenSkyのレート制限に配慮し、少し余裕を持たせて60秒〜90秒ごとにチェック
         time.sleep(60)
 
 @app.route("/")
