@@ -3,24 +3,25 @@ import math
 import time
 import threading
 import requests
-from flask import Flask
+from flask import Flask, render_template, jsonify, request
+from datetime import datetime
 
-app = Flask(__name__)
+app = Flask(__name__, static_folder='web', static_url_path='/web')
 
-# 設定（環境変数から取得）
+# 設定（環境変数から取得。デフォルトは福岡周辺）
 LAT = float(os.environ.get("LATITUDE", "33.5"))
 LON = float(os.environ.get("LONGITUDE", "130.33"))
-RADIUS_NM = float(os.environ.get("RADIUS_NM", "10"))    # 検知半径（海里）
+RADIUS_NM = float(os.environ.get("RADIUS_NM", "10"))
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "Flight-Alert")
 
-# OpenSkyの認証情報（任意。無料アカウントがあればさらに安定します）
+# OpenSkyの認証情報（任意）
 OPENSKY_USER = os.environ.get("OPENSKY_USER", None)
 OPENSKY_PASS = os.environ.get("OPENSKY_PASS", None)
 
 # 一度通知した機体を記憶するセット
 notified_aircraft = set()
 
-# よく飛んでくる航空会社のICAO3レターコード辞書
+# 航空会社のICAO3レターコード辞書
 AIRLINE_DICT = {
     "JAL": "日本航空 (JAL)",
     "ANA": "全日空 (ANA)",
@@ -50,6 +51,41 @@ AIRLINE_DICT = {
     "FDX": "フェデックス (貨物)",
 }
 
+# 空港座標リストや天気アイコン等はそのまま維持
+AIRPORT_COORDS = {
+    "福岡": {"lat": 33.5859, "lon": 130.4507},
+    "羽田": {"lat": 35.5494, "lon": 139.7798},
+    "成田": {"lat": 35.7647, "lon": 140.3863},
+    "新千歳": {"lat": 42.7752, "lon": 141.6923},
+    "伊丹": {"lat": 34.7855, "lon": 135.4382},
+    "関西": {"lat": 34.4320, "lon": 135.2304},
+    "那覇": {"lat": 26.1958, "lon": 127.6458},
+}
+
+WEATHER_ICONS = {
+    0: "☀️", 1: "🌤️", 2: "⛅", 3: "☁️",
+    45: "🌫️", 61: "☔", 71: "❄️", 80: "🌦️", 95: "⚡"
+}
+
+flight_data = {
+    "gate": "82",
+    "title_ja": "搭乗中",
+    "title_en": "NOW BOARDING",
+    "destination_ja": "福江",
+    "destination_en": "GOTO FUKUE",
+    "airline_code": "ORC",
+    "flight_no": "ORC97",
+    "co_airline_code": "ANA",
+    "co_flight_no": "ANA4697",
+    "departure_time": "9:35",
+    "changed_time": "9:45",
+    "boarding_time": "9:15",
+    "weather_icon": "☀️",
+    "weather_temp": "21°C",
+    "weather_date": datetime.now().strftime("%m月%d日"),
+    "notice_message": "おくれ（使用機到着遅れのため）"
+}
+
 def parse_flight_info(callsign):
     callsign = callsign.strip().upper()
     if len(callsign) >= 4 and callsign[:3].isalpha():
@@ -61,9 +97,8 @@ def parse_flight_info(callsign):
 
 def check_flights():
     global notified_aircraft
-    print("✈️ 航空機監視スレッドを開始しました（OpenSky API接続版）。", flush=True)
+    print("✈️ 航空機監視スレッドを開始しました（OpenSky・統合版）。", flush=True)
     
-    # OpenSky用のバウンディングボックスを計算 (1海里 ≒ 1/60度)
     lat_delta = RADIUS_NM / 60.0
     lon_delta = RADIUS_NM / (60.0 * math.cos(math.radians(LAT)))
     
@@ -77,7 +112,6 @@ def check_flights():
     while True:
         try:
             url = f"https://opensky-network.org/api/states/all?lamin={lamin}&lamax={lamax}&lomin={lomin}&lomax={lomax}"
-            
             response = requests.get(url, auth=auth, timeout=15)
             
             if response.status_code == 200:
@@ -132,15 +166,52 @@ def check_flights():
             
         time.sleep(60)
 
-@app.route("/")
+@app.route('/')
 def index():
-    return "Flight Alert Bot (OpenSky) is running smoothly!"
+    return render_template('main.html')
+
+@app.route('/api/flight-data', methods=['GET'])
+def get_flight_data():
+    return jsonify(flight_data)
+
+@app.route('/api/update-flight-data', methods=['POST'])
+def update_flight_data():
+    global flight_data
+    req_data = request.get_json()
+    if req_data:
+        flight_data.update(req_data)
+    return jsonify(flight_data)
+
+@app.route('/api/weather', methods=['GET'])
+def get_weather():
+    dest = request.args.get('destination', '福岡')
+    coords = AIRPORT_COORDS.get(dest, AIRPORT_COORDS["福岡"])
+    
+    try:
+        url = f"https://api.open-meteo.com/v1/forecast?latitude={coords['lat']}&longitude={coords['lon']}&current_weather=true"
+        response = requests.get(url, timeout=5)
+        data = response.json()
+        
+        if "current_weather" in data:
+            current = data["current_weather"]
+            temp = f"{round(current['temperature'])}°C"
+            weather_code = current.get("weathercode", 0)
+            icon = WEATHER_ICONS.get(weather_code, "☀️")
+            return jsonify({"icon": icon, "temp": temp})
+    except Exception as e:
+        print("天気API取得エラー:", e)
+        
+    return jsonify({"icon": "☀️", "temp": "--°C"})
+
+@app.route('/api/fetch-live-flight', methods=['POST'])
+def fetch_live_flight():
+    return jsonify({"status": "ok", "message": "OpenSky background monitoring active"})
 
 def run_background_checker():
     thread = threading.Thread(target=check_flights, daemon=True)
     thread.start()
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     run_background_checker()
     port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host='0.0.0.0', port=port, debug=True)
